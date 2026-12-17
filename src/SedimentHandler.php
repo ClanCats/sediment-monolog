@@ -42,17 +42,50 @@ trait ShipsBatches
     /** @var array{sent: int, dropped: int, spooled: int} */
     private array $stats = ['sent' => 0, 'dropped' => 0, 'spooled' => 0];
 
-    private string $token = '';
-    private int $maxRecords = 1000;
-    private int $maxBytes = 1048576;
-    private float $flushSeconds = 1.0;
-    private float $timeout = 3.0;
-    private float $connectTimeout = 1.0;
-    private int $attempts = 3;
-    private ?string $spool = null;
-    private int $spoolBytes = 16777216;
-    private float $downSeconds = 5.0;
-    private int $maxRecordBytes = 1048576;
+    private string $token;
+    private int $maxRecords;
+    private int $maxBytes;
+    private float $flushSeconds;
+    private float $timeout;
+    private float $connectTimeout;
+    private int $attempts;
+    private ?string $spool;
+    private int $spoolBytes;
+    private float $downSeconds;
+    private int $maxRecordBytes;
+
+    /**
+     * The options are listed on `SedimentHandler`. `$level` is what the Monolog in use takes: a
+     * `Level`, a name or a number (100 is debug in both).
+     *
+     * @param int|string|Level     $level
+     * @param array<string, mixed> $resource
+     */
+    public function __construct(
+        string $url,
+        string $token,
+        $level = 100,
+        bool $bubble = true,
+        ?string $producer = null,
+        int $maxRecords = 1000,
+        int $maxBytes = 1048576,
+        float $flushSeconds = 1.0,
+        float $timeout = 3.0,
+        float $connectTimeout = 1.0,
+        int $attempts = 3,
+        ?string $spool = null,
+        int $spoolBytes = 16777216,
+        float $downSeconds = 5.0,
+        int $maxRecordBytes = 1048576,
+        string $filter = 'quick',
+        array $resource = [],
+    ) {
+        parent::__construct($level, $bubble);
+        [$this->token, $this->maxRecords, $this->maxBytes, $this->flushSeconds, $this->timeout, $this->connectTimeout, $this->attempts, $this->spool, $this->spoolBytes, $this->downSeconds, $this->maxRecordBytes]
+            = [$token, $maxRecords, $maxBytes, $flushSeconds, $timeout, $connectTimeout, $attempts, $spool, $spoolBytes, $downSeconds, $maxRecordBytes];
+        new Filter($filter);
+        $this->setUp($url, $producer, $filter, $resource);
+    }
 
     /**
      * The handler's set-up, shared by its Monolog 2 and Monolog 3 forms.
@@ -373,65 +406,36 @@ trait ShipsBatches
 
 }
 
-if (class_exists(LogRecord::class)) {
 /**
-     * Ships Monolog records to a sediment log server, as sediment events (`SedimentFormatter`).
-     * Works with Monolog 2 and 3.
-     *
-     * Records are kept in memory and sent together, as one gzipped request to `/api/ingest`: when 1000
-     * have collected, when they reach 1 MiB, when the oldest is a second old (checked as records
-     * come), and always on `close()` (end of the PHP request) and `reset()` (between queue jobs in
-     * Laravel and Symfony workers). Logging a record costs an array append.
-     *
-     * Each batch carries a producer name, a batch number and a resource (host, process id, SAPI and
-     * whatever `resource` adds); a failed request is retried with the same number, so the server stores
-     * a batch once however often it arrives. What still cannot be sent goes to the `spool` folder when
-     * one is given and is sent first next time, as it was. The handler never throws into the
-     * application: anything that goes wrong is written once to PHP's error log.
-     *
-     * Options (named arguments, in any order after `url` and `token`):
-     *
-     * - `level`, `bubble`: as every Monolog handler.
-     * - `producer`: stays the same for this sender; default host name + "-php".
-     * - `filter`: `off`, `quick` (default) or `heavy`, how hard secrets are kept out (see `Filter`).
-     * - `resource`: what every event of this handler shares, `['env' => 'prod', 'version' => '1.4']`.
-     * - `maxRecords` (1000), `maxBytes` (1 MiB), `flushSeconds` (1.0): when a batch goes.
-     * - `timeout` (3.0), `connectTimeout` (1.0), `attempts` (3): how one batch is tried.
-     * - `spool` (null), `spoolBytes` (16 MiB), `downSeconds` (5.0): what happens while the server is away.
-     * - `maxRecordBytes` (1 MiB): a bigger record is dropped here (the server refuses it anyway).
-     */
+ * Ships Monolog records to a sediment log server, as sediment events (`SedimentFormatter`).
+ * Works with Monolog 2 and 3.
+ *
+ * Records are kept in memory and sent together, as one gzipped request to `/api/ingest`: when 1000
+ * have collected, when they reach 1 MiB, when the oldest is a second old (checked as records
+ * come), and always on `close()` (end of the PHP request) and `reset()` (between queue jobs in
+ * Laravel and Symfony workers). Logging a record costs an array append.
+ *
+ * Each batch carries a producer name, a batch number and a resource (host, process id, SAPI and
+ * whatever `resource` adds); a failed request is retried with the same number, so the server stores
+ * a batch once however often it arrives. What still cannot be sent goes to the `spool` folder when
+ * one is given and is sent first next time, as it was. The handler never throws into the
+ * application: anything that goes wrong is written once to PHP's error log.
+ *
+ * Options (named arguments, in any order after `url` and `token`):
+ *
+ * - `level`, `bubble`: as every Monolog handler.
+ * - `producer`: stays the same for this sender; default host name + "-php".
+ * - `filter`: `off`, `quick` (default) or `heavy`, how hard secrets are kept out (see `Filter`).
+ * - `resource`: what every event of this handler shares, `['env' => 'prod', 'version' => '1.4']`.
+ * - `maxRecords` (1000), `maxBytes` (1 MiB), `flushSeconds` (1.0): when a batch goes.
+ * - `timeout` (3.0), `connectTimeout` (1.0), `attempts` (3): how one batch is tried.
+ * - `spool` (null), `spoolBytes` (16 MiB), `downSeconds` (5.0): what happens while the server is away.
+ * - `maxRecordBytes` (1 MiB): a bigger record is dropped here (the server refuses it anyway).
+ */
+if (class_exists(LogRecord::class)) {
     class SedimentHandler extends AbstractProcessingHandler
     {
         use ShipsBatches;
-
-        /**
-         * @param array<string, mixed> $resource
-         */
-        public function __construct(
-            string $url,
-            string $token,
-            int|string|Level $level = Level::Debug,
-            bool $bubble = true,
-            ?string $producer = null,
-            int $maxRecords = 1000,
-            int $maxBytes = 1048576,
-            float $flushSeconds = 1.0,
-            float $timeout = 3.0,
-            float $connectTimeout = 1.0,
-            int $attempts = 3,
-            ?string $spool = null,
-            int $spoolBytes = 16777216,
-            float $downSeconds = 5.0,
-            int $maxRecordBytes = 1048576,
-            string $filter = 'quick',
-            array $resource = [],
-        ) {
-            parent::__construct($level, $bubble);
-            [$this->token, $this->maxRecords, $this->maxBytes, $this->flushSeconds, $this->timeout, $this->connectTimeout, $this->attempts, $this->spool, $this->spoolBytes, $this->downSeconds, $this->maxRecordBytes]
-                = [$token, $maxRecords, $maxBytes, $flushSeconds, $timeout, $connectTimeout, $attempts, $spool, $spoolBytes, $downSeconds, $maxRecordBytes];
-            new Filter($filter);
-            $this->setUp($url, $producer, $filter, $resource);
-        }
 
         protected function write(LogRecord $record): void
         {
@@ -439,65 +443,9 @@ if (class_exists(LogRecord::class)) {
         }
     }
 } else {
-/**
-     * Ships Monolog records to a sediment log server, as sediment events (`SedimentFormatter`).
-     * Works with Monolog 2 and 3.
-     *
-     * Records are kept in memory and sent together, as one gzipped request to `/api/ingest`: when 1000
-     * have collected, when they reach 1 MiB, when the oldest is a second old (checked as records
-     * come), and always on `close()` (end of the PHP request) and `reset()` (between queue jobs in
-     * Laravel and Symfony workers). Logging a record costs an array append.
-     *
-     * Each batch carries a producer name, a batch number and a resource (host, process id, SAPI and
-     * whatever `resource` adds); a failed request is retried with the same number, so the server stores
-     * a batch once however often it arrives. What still cannot be sent goes to the `spool` folder when
-     * one is given and is sent first next time, as it was. The handler never throws into the
-     * application: anything that goes wrong is written once to PHP's error log.
-     *
-     * Options (named arguments, in any order after `url` and `token`):
-     *
-     * - `level`, `bubble`: as every Monolog handler.
-     * - `producer`: stays the same for this sender; default host name + "-php".
-     * - `filter`: `off`, `quick` (default) or `heavy`, how hard secrets are kept out (see `Filter`).
-     * - `resource`: what every event of this handler shares, `['env' => 'prod', 'version' => '1.4']`.
-     * - `maxRecords` (1000), `maxBytes` (1 MiB), `flushSeconds` (1.0): when a batch goes.
-     * - `timeout` (3.0), `connectTimeout` (1.0), `attempts` (3): how one batch is tried.
-     * - `spool` (null), `spoolBytes` (16 MiB), `downSeconds` (5.0): what happens while the server is away.
-     * - `maxRecordBytes` (1 MiB): a bigger record is dropped here (the server refuses it anyway).
-     */
     class SedimentHandler extends AbstractProcessingHandler
     {
         use ShipsBatches;
-
-        /**
-         * @param int|string           $level
-         * @param array<string, mixed> $resource
-         */
-        public function __construct(
-            string $url,
-            string $token,
-            $level = \Monolog\Logger::DEBUG,
-            bool $bubble = true,
-            ?string $producer = null,
-            int $maxRecords = 1000,
-            int $maxBytes = 1048576,
-            float $flushSeconds = 1.0,
-            float $timeout = 3.0,
-            float $connectTimeout = 1.0,
-            int $attempts = 3,
-            ?string $spool = null,
-            int $spoolBytes = 16777216,
-            float $downSeconds = 5.0,
-            int $maxRecordBytes = 1048576,
-            string $filter = 'quick',
-            array $resource = [],
-        ) {
-            parent::__construct($level, $bubble);
-            [$this->token, $this->maxRecords, $this->maxBytes, $this->flushSeconds, $this->timeout, $this->connectTimeout, $this->attempts, $this->spool, $this->spoolBytes, $this->downSeconds, $this->maxRecordBytes]
-                = [$token, $maxRecords, $maxBytes, $flushSeconds, $timeout, $connectTimeout, $attempts, $spool, $spoolBytes, $downSeconds, $maxRecordBytes];
-            new Filter($filter);
-            $this->setUp($url, $producer, $filter, $resource);
-        }
 
         /**
          * @param array<string, mixed> $record
