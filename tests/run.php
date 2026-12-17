@@ -3,12 +3,20 @@
 declare(strict_types=1);
 
 // The handler against a stub server: batching, retries with the same batch number, refused
-// batches, the spool and its resend, masking, and never throwing. `php tests/run.php`.
+// batches, the spool and its resend, sediment events with their resource, filtering, the request
+// id and scope processors, and never throwing. `php tests/run.php`; with SEDIMENT_AUTOLOAD set to
+// another autoloader (scripts/monolog2-check.sh) the same tests run against Monolog 2.
 
-require __DIR__ . '/../vendor/autoload.php';
+require getenv('SEDIMENT_AUTOLOAD') ?: __DIR__ . '/../vendor/autoload.php';
 
 use Monolog\Formatter\LineFormatter;
 use Monolog\Logger;
+use Sediment\Monolog\Filter;
+use Sediment\Monolog\RequestId;
+use Sediment\Monolog\RequestProcessor;
+use Sediment\Monolog\Scope;
+use Sediment\Monolog\ScopeProcessor;
+use Sediment\Monolog\SedimentFormatter;
 use Sediment\Monolog\SedimentHandler;
 
 $failures = 0;
@@ -81,15 +89,21 @@ function handler(Stub $stub, array $options = []): SedimentHandler
     return new SedimentHandler(...['url' => $stub->url, 'token' => 'sed_test_token', 'producer' => 'test-1'] + $options);
 }
 
-/** @return list<array<string, mixed>> */
-function records(string $ndjson): array
+/** @return array<string, mixed> the batch a request body holds */
+function batch(string $body): array
 {
-    return array_map(fn ($l) => json_decode($l, true), array_values(array_filter(explode("\n", $ndjson))));
+    return json_decode($body, true);
+}
+
+/** @return list<array<string, mixed>> */
+function records(string $body): array
+{
+    return batch($body)['events'];
 }
 
 function spooled(string $dir): array
 {
-    $files = glob("{$dir}/*.ndjson.gz") ?: [];
+    $files = glob("{$dir}/*.json.gz") ?: [];
     sort($files);
     return $files;
 }
@@ -113,13 +127,16 @@ $tests = [
         check($r['path'] === '/api/ingest', 'posted to /api/ingest');
         check($r['headers']['authorization'] === 'Bearer sed_test_token', 'bearer token');
         check($r['headers']['content-encoding'] === 'gzip', 'gzipped');
-        check($r['headers']['content-type'] === 'application/x-ndjson', 'ndjson');
-        check($r['headers']['x-sediment-producer'] === 'test-1', 'producer');
-        check((int) $r['headers']['x-sediment-batch'] > 0, 'a batch number');
-        check($r['headers']['x-sediment-batch'] !== $reqs[1]['headers']['x-sediment-batch'], 'a new number per batch');
-        $first = records($r['body']);
-        check(count($first) === 3 && $first[0]['message'] === 'line 0', 'three records, in order');
-        check($first[0]['level_name'] === 'INFO' && $first[0]['channel'] === 'shop' && $first[0]['context']['n'] === 0, 'JsonFormatter shape');
+        check($r['headers']['content-type'] === 'application/json', 'a JSON batch');
+        $b = batch($r['body']);
+        check($b['producer'] === 'test-1', 'producer');
+        check($b['batch'] > 0, 'a batch number');
+        check($b['batch'] !== batch($reqs[1]['body'])['batch'], 'a new number per batch');
+        check($b['resource']['instance'] === gethostname() && $b['resource']['pid'] === getmypid() && $b['resource']['php.sapi'] === PHP_SAPI, 'the resource names host, pid and SAPI');
+        $first = $b['events'];
+        check(count($first) === 3 && $first[0]['msg'] === 'line 0', 'three records, in order');
+        check($first[0]['level'] === 'info' && $first[0]['attrs']['channel'] === 'shop' && $first[0]['attrs']['n'] === 0, 'sediment event shape');
+        check(preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}[+-]\d\d:\d\d$/', $first[0]['t']) === 1, 'RFC 3339 time with microseconds');
         check(count(records($reqs[2]['body'])) === 1, 'one record left for close');
         check($h->stats()['sent'] === 3, 'three sent');
     },
@@ -130,7 +147,7 @@ $tests = [
         $h->close();
         $reqs = $stub->requests();
         check(count($reqs) === 3, 'three tries');
-        check(count(array_unique(array_map(fn ($r) => $r['headers']['x-sediment-batch'], $reqs))) === 1, 'one batch number for all tries');
+        check(count(array_unique(array_map(fn ($r) => batch($r['body'])['batch'], $reqs))) === 1, 'one batch number for all tries');
         check($h->stats() === ['sent' => 1, 'dropped' => 0, 'spooled' => 0], 'sent once');
     },
     'a_refused_batch_is_dropped_not_retried' => function () use ($stub, $spool) {
@@ -149,7 +166,7 @@ $tests = [
         $h->close();
         $files = spooled($spool);
         check(count($files) === 1, 'one batch in the spool');
-        $number = $stub->requests()[0]['headers']['x-sediment-batch'] ?? '';
+        $number = batch($stub->requests()[0]['body'])['batch'] ?? 0;
         check(file_exists("{$spool}/.down"), 'the spool remembers the server is down');
 
         // while it is down, new batches go straight to the spool
@@ -166,9 +183,9 @@ $tests = [
         $h3->close();
         $reqs = $stub->requests();
         check(count($reqs) === 3, 'both spooled batches, then the new one');
-        check(($reqs[0]['headers']['x-sediment-batch'] ?? '') === $number, 'the oldest first, with its own number');
-        check(records($reqs[0]['body'])[0]['message'] === 'kept for later', 'its records');
-        check(records($reqs[2]['body'])[0]['message'] === 'back', 'then the new one');
+        check((batch($reqs[0]['body'])['batch'] ?? 0) === $number, 'the oldest first, with its own number');
+        check(records($reqs[0]['body'])[0]['msg'] === 'kept for later', 'its records');
+        check(records($reqs[2]['body'])[0]['msg'] === 'back', 'then the new one');
         check(spooled($spool) === [], 'the spool is empty');
     },
     'the_spool_drops_its_oldest_when_full' => function () use ($stub, $spool) {
@@ -178,14 +195,14 @@ $tests = [
         }
         @unlink("{$spool}/.down");
         for ($i = 0; $i < 3; $i++) {
-            $h = handler($stub, ['spool' => $spool, 'attempts' => 1, 'downSeconds' => 0.0, 'spoolBytes' => 200]);
+            $h = handler($stub, ['spool' => $spool, 'attempts' => 1, 'downSeconds' => 0.0, 'spoolBytes' => 450]);
             (new Logger('a', [$h]))->info(str_repeat("batch {$i} ", 20));
             $h->close();
         }
         $files = spooled($spool);
         check(count($files) < 3 && count($files) >= 1, 'the oldest went');
         $left = records(gzdecode(file_get_contents(end($files))));
-        check(str_starts_with($left[0]['message'], 'batch 2'), 'the newest stays');
+        check(str_starts_with($left[0]['msg'], 'batch 2'), 'the newest stays');
     },
     'nothing_throws_when_the_server_is_gone' => function () {
         $h = new SedimentHandler('http://127.0.0.1:9', 'sed_x_y', attempts: 2, connectTimeout: 0.2);
@@ -201,9 +218,68 @@ $tests = [
         (new Logger('a', [$h]))->info('login', ['user' => 'ada', 'password' => 'hunter2', 'headers' => ['Authorization' => 'Bearer x', 'X-Api-Key' => 'k']]);
         $h->close();
         $r = records($stub->requests()[0]['body'])[0];
-        check($r['context']['user'] === 'ada', 'plain keys stay');
-        check($r['context']['password'] === '[redacted]', 'password masked');
-        check($r['context']['headers']['Authorization'] === '[redacted]' && $r['context']['headers']['X-Api-Key'] === '[redacted]', 'nested secrets masked');
+        check($r['attrs']['user'] === 'ada', 'plain keys stay');
+        check($r['attrs']['password'] === '[redacted]', 'password masked');
+        check($r['attrs']['headers']['Authorization'] === '[redacted]' && $r['attrs']['headers']['X-Api-Key'] === '[redacted]', 'nested secrets masked');
+    },
+    'a_heavy_filter_masks_secrets_in_the_text' => function () use ($stub) {
+        $stub->answer('200');
+        $h = handler($stub, ['filter' => 'heavy']);
+        (new Logger('a', [$h]))->error('GET /v1/x?access_token=abcdef123456&y=1 failed', ['body' => '{"password":"hunter2","user":"ada"}']);
+        $h->close();
+        $r = records($stub->requests()[0]['body'])[0];
+        check($r['msg'] === 'GET /v1/x?access_token=[redacted]&y=1 failed', 'the token in the URL');
+        check($r['attrs']['body'] === '{"password":"[redacted]","user":"ada"}', 'a secret pair in a JSON string');
+        $f = new Filter('heavy');
+        check($f->text('Authorization: Bearer abcdefghijklmnop') === 'Authorization: Bearer [redacted]', 'bearer');
+        check($f->text('dsn mysql://pjas:hunter2@db-01/pjas') === 'dsn mysql://pjas:[redacted]@db-01/pjas', 'url credentials');
+        check($f->text('[apiToken:protected] => s3cr3tvalue99 [took:protected] => 2658') === '[apiToken:protected] => [redacted] [took:protected] => 2658', 'print_r');
+        check($f->text('Pipeline execution failed: fetching adform orders. ID: 4379936') === 'Pipeline execution failed: fetching adform orders. ID: 4379936', 'ordinary text stays');
+        check((new Filter('quick'))->secret('accessToken') && !(new Filter('quick'))->secret('campaign'), 'camelCase keys');
+        check((new Filter('off'))->value('password', 'x') === 'x', 'off masks nothing');
+    },
+    'an_exception_becomes_attributes' => function () use ($stub) {
+        $stub->answer('200');
+        $h = handler($stub);
+        $inner = new LogicException('empty response', 7);
+        (new Logger('a', [$h]))->error('publish failed', ['exception' => new RuntimeException('pipeline failed', 3, $inner)]);
+        $h->close();
+        $a = records($stub->requests()[0]['body'])[0]['attrs'];
+        check($a['exception.class'] === 'RuntimeException' && $a['exception.message'] === 'pipeline failed' && $a['exception.code'] === 3, 'class, message, code');
+        check($a['exception.file'] === __FILE__ && is_int($a['exception.line']) && str_contains($a['exception.trace'], '#0'), 'file, line, trace');
+        check(str_starts_with($a['exception.previous'][0], 'LogicException: empty response at '), 'the previous one');
+    },
+    'the_request_id_is_the_trace_and_scope_adds_attributes' => function () use ($stub) {
+        $stub->answer('200');
+        RequestId::reset();
+        $id = RequestId::begin('req-from-nginx-1');
+        check($id === 'req-from-nginx-1', 'a usable incoming id is kept');
+        check(RequestId::begin('bad id with spaces') !== 'bad id with spaces', 'an unusable one is replaced');
+        RequestId::begin('req-2');
+        $h = handler($stub);
+        $log = new Logger('a', [$h], [new RequestProcessor(), new ScopeProcessor()]);
+        Scope::set('user', 61);
+        Scope::run(['campaign' => 58397], fn () => $log->info('publishing', ['order' => 85492]));
+        $log->info('after', ['user' => 7]);
+        $h->close();
+        $rs = records($stub->requests()[0]['body']);
+        check($rs[0]['trace'] === 'req-2' && $rs[1]['trace'] === 'req-2', 'the request id is the trace');
+        check($rs[0]['attrs']['campaign'] === 58397 && $rs[0]['attrs']['user'] === 61 && $rs[0]['attrs']['order'] === 85492, 'scope and context together');
+        check(!isset($rs[1]['attrs']['campaign']), 'the inner scope ended');
+        check($rs[1]['attrs']['user'] === 7, "the record's own context wins");
+        check(str_starts_with($rs[0]['attrs']['cli.command'], 'run.php'), 'where it ran');
+        Scope::clear();
+    },
+    'the_formatter_alone_writes_lines_for_the_tcp_intake' => function () {
+        $f = new SedimentFormatter('quick', ['instance' => 'web-1', 'env' => 'prod']);
+        $h = new Monolog\Handler\TestHandler();
+        $h->setFormatter($f);
+        (new Logger('shop', [$h]))->warning('slow', ['ms' => 812, 'token' => 'abc']);
+        $line = $h->getRecords()[0]['formatted'];
+        check(str_ends_with($line, "\n"), 'one line');
+        $e = json_decode($line, true);
+        check($e['instance'] === 'web-1' && $e['attrs']['env'] === 'prod' && $e['level'] === 'warning', 'resource and level');
+        check($e['attrs']['token'] === '[redacted]' && $e['attrs']['ms'] === 812, 'filtered');
     },
     'an_old_record_flushes_on_the_next_one' => function () use ($stub) {
         $stub->answer('200');

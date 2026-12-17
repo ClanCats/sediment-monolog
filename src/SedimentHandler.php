@@ -7,35 +7,25 @@ namespace Sediment\Monolog;
 use CurlHandle;
 use CurlSharePersistentHandle;
 use Monolog\Formatter\FormatterInterface;
-use Monolog\Formatter\JsonFormatter;
 use Monolog\Handler\AbstractProcessingHandler;
 use Monolog\Level;
 use Monolog\LogRecord;
 
 /**
- * Ships Monolog records to a sediment log server.
- *
- * Records are kept in memory and sent together, as one gzipped NDJSON request to
- * `/api/ingest`: when 1000 have collected, when they reach 1 MiB, when the oldest is a second
- * old (checked as records come), and always on `close()` (end of the PHP request) and
- * `reset()` (between queue jobs in Laravel and Symfony workers). Logging a record costs an
- * array append.
- *
- * Each request carries a producer name and a batch number, and a failed request is retried
- * with the same number, so the server stores a batch once however often it arrives. What
- * still cannot be sent goes to the `spool` folder when one is given and is sent first next
- * time, with its original number. The handler never throws into the application: anything
- * that goes wrong is written once to PHP's error log.
+ * What `SedimentHandler` does with formatted records, the same under Monolog 2 and 3.
  */
-class SedimentHandler extends AbstractProcessingHandler
+trait ShipsBatches
 {
-    private const SECRET = '/(password|passwd|secret|^token$|_token$|authorization|cookie|api_?key|private_?key)/';
-    private const SPOOL_SUFFIX = '.ndjson.gz';
+    private const SPOOL_SUFFIX = '.json.gz';
 
     private static ?CurlSharePersistentHandle $share = null;
 
     private string $endpoint;
     private string $producer;
+
+    /** @var array<string, mixed> */
+    private array $resource = [];
+    private string $formatterFilter = 'quick';
 
     /** @var list<string> */
     private array $lines = [];
@@ -52,43 +42,29 @@ class SedimentHandler extends AbstractProcessingHandler
     /** @var array{sent: int, dropped: int, spooled: int} */
     private array $stats = ['sent' => 0, 'dropped' => 0, 'spooled' => 0];
 
+    private string $token = '';
+    private int $maxRecords = 1000;
+    private int $maxBytes = 1048576;
+    private float $flushSeconds = 1.0;
+    private float $timeout = 3.0;
+    private float $connectTimeout = 1.0;
+    private int $attempts = 3;
+    private ?string $spool = null;
+    private int $spoolBytes = 16777216;
+    private float $downSeconds = 5.0;
+    private int $maxRecordBytes = 1048576;
+
     /**
-     * @param string  $url            The sediment server, e.g. https://logs.example.com
-     * @param string  $token          An ingest token (sed_...): it decides the service
-     * @param ?string $producer       Stays the same for this sender; default: host name + "-php"
-     * @param int     $maxRecords     Send when this many records are waiting
-     * @param int     $maxBytes       Send when the waiting records reach this many bytes
-     * @param float   $flushSeconds   Send when the oldest waiting record is this old (checked on each record)
-     * @param float   $timeout        Seconds one request may take
-     * @param float   $connectTimeout Seconds connecting may take
-     * @param int     $attempts       Tries per batch before it is spooled (or dropped)
-     * @param ?string $spool          A folder for batches that could not be sent; null drops them
-     * @param int     $spoolBytes     The most the spool holds; the oldest batches go first
-     * @param float   $downSeconds    After a batch failed, how long to send nothing new (and only spool)
-     * @param int     $maxRecordBytes A record bigger than this is dropped here (the server refuses it anyway)
-     * @param bool    $mask           Replace secret-looking keys in context and extra with "[redacted]"
+     * The handler's set-up, shared by its Monolog 2 and Monolog 3 forms.
+     *
+     * @param array<string, mixed> $resource
      */
-    public function __construct(
-        string $url,
-        private string $token,
-        int|string|Level $level = Level::Debug,
-        bool $bubble = true,
-        ?string $producer = null,
-        private int $maxRecords = 1000,
-        private int $maxBytes = 1048576,
-        private float $flushSeconds = 1.0,
-        private float $timeout = 3.0,
-        private float $connectTimeout = 1.0,
-        private int $attempts = 3,
-        private ?string $spool = null,
-        private int $spoolBytes = 16777216,
-        private float $downSeconds = 5.0,
-        private int $maxRecordBytes = 1048576,
-        private bool $mask = true,
-    ) {
-        parent::__construct($level, $bubble);
+    private function setUp(string $url, ?string $producer, string $filter, array $resource): void
+    {
         $this->endpoint = rtrim($url, '/') . '/api/ingest';
         $this->producer = $producer ?? ((gethostname() ?: 'unknown') . '-php');
+        $this->resource = $resource + ['instance' => gethostname() ?: 'unknown', 'pid' => getmypid(), 'php.sapi' => PHP_SAPI];
+        $this->formatterFilter = $filter;
         // flushes at the end of the request too when nothing closes the logger; this runs after
         // fastcgi_finish_request(), which Symfony and Laravel call, so nobody waits for it
         register_shutdown_function(function (): void {
@@ -96,25 +72,14 @@ class SedimentHandler extends AbstractProcessingHandler
         });
     }
 
-    public function handle(LogRecord $record): bool
+    /**
+     * Takes one formatted event (a JSON line).
+     */
+    private function push(string $line): void
     {
-        if (!$this->isHandling($record)) {
-            return false;
-        }
-        if ($this->mask) {
-            $record = $record->with(context: self::masked($record->context), extra: self::masked($record->extra));
-        }
-        return parent::handle($record);
-    }
-
-    protected function write(LogRecord $record): void
-    {
-        $line = (string) $record->formatted;
+        $line = rtrim($line, "\n");
         if ($line === '') {
             return;
-        }
-        if (!str_ends_with($line, "\n")) {
-            $line .= "\n";
         }
         if (strlen($line) > $this->maxRecordBytes) {
             $this->stats['dropped']++;
@@ -124,7 +89,7 @@ class SedimentHandler extends AbstractProcessingHandler
         $this->closed = false;
         $this->oldest ??= microtime(true);
         $this->lines[] = $line;
-        $this->bytes += strlen($line);
+        $this->bytes += strlen($line) + 1;
         if (
             count($this->lines) >= $this->maxRecords
             || $this->bytes >= $this->maxBytes
@@ -146,7 +111,11 @@ class SedimentHandler extends AbstractProcessingHandler
         try {
             $this->resend();
             if ($this->lines !== []) {
-                $body = implode('', $this->lines);
+                $batch = random_int(1, PHP_INT_MAX);
+                // the resource travels in the body, so a spooled batch keeps the one it was made with
+                $body = '{"producer":' . json_encode($this->producer) . ',"batch":' . $batch
+                    . ',"resource":' . json_encode($this->resource, JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR)
+                    . ',"events":[' . implode(',', $this->lines) . ']}';
                 $this->lines = [];
                 $this->bytes = 0;
                 $this->oldest = null;
@@ -156,7 +125,6 @@ class SedimentHandler extends AbstractProcessingHandler
                     $this->complain('gzip', 'a batch could not be compressed and was dropped');
                     return;
                 }
-                $batch = random_int(1, PHP_INT_MAX);
                 if ($this->down() || $this->deliver($packed, $batch) === Outcome::Failed) {
                     $this->keep($packed, $batch);
                 }
@@ -184,12 +152,12 @@ class SedimentHandler extends AbstractProcessingHandler
     }
 
     /**
-     * Only JSON goes to sediment: a formatter that is not a JsonFormatter (Laravel sets a
-     * LineFormatter on every handler) is ignored.
+     * Only sediment events go to sediment: a formatter that is not a SedimentFormatter (Laravel
+     * sets a LineFormatter on every handler) is ignored.
      */
     public function setFormatter(FormatterInterface $formatter): static
     {
-        if ($formatter instanceof JsonFormatter) {
+        if ($formatter instanceof SedimentFormatter) {
             return parent::setFormatter($formatter);
         }
         return $this;
@@ -207,9 +175,7 @@ class SedimentHandler extends AbstractProcessingHandler
 
     protected function getDefaultFormatter(): FormatterInterface
     {
-        $f = new JsonFormatter(JsonFormatter::BATCH_MODE_NEWLINES, true);
-        $f->includeStacktraces(true);
-        return $f;
+        return new SedimentFormatter($this->formatterFilter);
     }
 
     /**
@@ -257,10 +223,8 @@ class SedimentHandler extends AbstractProcessingHandler
             CURLOPT_POSTFIELDS => $packed,
             CURLOPT_HTTPHEADER => [
                 'Authorization: Bearer ' . $this->token,
-                'Content-Type: application/x-ndjson',
+                'Content-Type: application/json',
                 'Content-Encoding: gzip',
-                'X-Sediment-Producer: ' . $this->producer,
-                'X-Sediment-Batch: ' . $batch,
                 // no "100 Continue" round trip before the body
                 'Expect:',
             ],
@@ -407,21 +371,140 @@ class SedimentHandler extends AbstractProcessingHandler
         error_log('sediment: ' . $message);
     }
 
-    /**
-     * @param array<mixed> $data
-     * @return array<mixed>
-     */
-    private static function masked(array $data): array
-    {
-        foreach ($data as $key => $value) {
-            $k = strtolower(str_replace('-', '_', (string) $key));
-            if (preg_match(self::SECRET, $k) === 1) {
-                $data[$key] = '[redacted]';
-            } elseif (is_array($value)) {
-                $data[$key] = self::masked($value);
-            }
-        }
-        return $data;
-    }
 }
 
+if (class_exists(LogRecord::class)) {
+/**
+     * Ships Monolog records to a sediment log server, as sediment events (`SedimentFormatter`).
+     * Works with Monolog 2 and 3.
+     *
+     * Records are kept in memory and sent together, as one gzipped request to `/api/ingest`: when 1000
+     * have collected, when they reach 1 MiB, when the oldest is a second old (checked as records
+     * come), and always on `close()` (end of the PHP request) and `reset()` (between queue jobs in
+     * Laravel and Symfony workers). Logging a record costs an array append.
+     *
+     * Each batch carries a producer name, a batch number and a resource (host, process id, SAPI and
+     * whatever `resource` adds); a failed request is retried with the same number, so the server stores
+     * a batch once however often it arrives. What still cannot be sent goes to the `spool` folder when
+     * one is given and is sent first next time, as it was. The handler never throws into the
+     * application: anything that goes wrong is written once to PHP's error log.
+     *
+     * Options (named arguments, in any order after `url` and `token`):
+     *
+     * - `level`, `bubble`: as every Monolog handler.
+     * - `producer`: stays the same for this sender; default host name + "-php".
+     * - `filter`: `off`, `quick` (default) or `heavy`, how hard secrets are kept out (see `Filter`).
+     * - `resource`: what every event of this handler shares, `['env' => 'prod', 'version' => '1.4']`.
+     * - `maxRecords` (1000), `maxBytes` (1 MiB), `flushSeconds` (1.0): when a batch goes.
+     * - `timeout` (3.0), `connectTimeout` (1.0), `attempts` (3): how one batch is tried.
+     * - `spool` (null), `spoolBytes` (16 MiB), `downSeconds` (5.0): what happens while the server is away.
+     * - `maxRecordBytes` (1 MiB): a bigger record is dropped here (the server refuses it anyway).
+     */
+    class SedimentHandler extends AbstractProcessingHandler
+    {
+        use ShipsBatches;
+
+        /**
+         * @param array<string, mixed> $resource
+         */
+        public function __construct(
+            string $url,
+            string $token,
+            int|string|Level $level = Level::Debug,
+            bool $bubble = true,
+            ?string $producer = null,
+            int $maxRecords = 1000,
+            int $maxBytes = 1048576,
+            float $flushSeconds = 1.0,
+            float $timeout = 3.0,
+            float $connectTimeout = 1.0,
+            int $attempts = 3,
+            ?string $spool = null,
+            int $spoolBytes = 16777216,
+            float $downSeconds = 5.0,
+            int $maxRecordBytes = 1048576,
+            string $filter = 'quick',
+            array $resource = [],
+        ) {
+            parent::__construct($level, $bubble);
+            [$this->token, $this->maxRecords, $this->maxBytes, $this->flushSeconds, $this->timeout, $this->connectTimeout, $this->attempts, $this->spool, $this->spoolBytes, $this->downSeconds, $this->maxRecordBytes]
+                = [$token, $maxRecords, $maxBytes, $flushSeconds, $timeout, $connectTimeout, $attempts, $spool, $spoolBytes, $downSeconds, $maxRecordBytes];
+            new Filter($filter);
+            $this->setUp($url, $producer, $filter, $resource);
+        }
+
+        protected function write(LogRecord $record): void
+        {
+            $this->push((string) $record->formatted);
+        }
+    }
+} else {
+/**
+     * Ships Monolog records to a sediment log server, as sediment events (`SedimentFormatter`).
+     * Works with Monolog 2 and 3.
+     *
+     * Records are kept in memory and sent together, as one gzipped request to `/api/ingest`: when 1000
+     * have collected, when they reach 1 MiB, when the oldest is a second old (checked as records
+     * come), and always on `close()` (end of the PHP request) and `reset()` (between queue jobs in
+     * Laravel and Symfony workers). Logging a record costs an array append.
+     *
+     * Each batch carries a producer name, a batch number and a resource (host, process id, SAPI and
+     * whatever `resource` adds); a failed request is retried with the same number, so the server stores
+     * a batch once however often it arrives. What still cannot be sent goes to the `spool` folder when
+     * one is given and is sent first next time, as it was. The handler never throws into the
+     * application: anything that goes wrong is written once to PHP's error log.
+     *
+     * Options (named arguments, in any order after `url` and `token`):
+     *
+     * - `level`, `bubble`: as every Monolog handler.
+     * - `producer`: stays the same for this sender; default host name + "-php".
+     * - `filter`: `off`, `quick` (default) or `heavy`, how hard secrets are kept out (see `Filter`).
+     * - `resource`: what every event of this handler shares, `['env' => 'prod', 'version' => '1.4']`.
+     * - `maxRecords` (1000), `maxBytes` (1 MiB), `flushSeconds` (1.0): when a batch goes.
+     * - `timeout` (3.0), `connectTimeout` (1.0), `attempts` (3): how one batch is tried.
+     * - `spool` (null), `spoolBytes` (16 MiB), `downSeconds` (5.0): what happens while the server is away.
+     * - `maxRecordBytes` (1 MiB): a bigger record is dropped here (the server refuses it anyway).
+     */
+    class SedimentHandler extends AbstractProcessingHandler
+    {
+        use ShipsBatches;
+
+        /**
+         * @param int|string           $level
+         * @param array<string, mixed> $resource
+         */
+        public function __construct(
+            string $url,
+            string $token,
+            $level = \Monolog\Logger::DEBUG,
+            bool $bubble = true,
+            ?string $producer = null,
+            int $maxRecords = 1000,
+            int $maxBytes = 1048576,
+            float $flushSeconds = 1.0,
+            float $timeout = 3.0,
+            float $connectTimeout = 1.0,
+            int $attempts = 3,
+            ?string $spool = null,
+            int $spoolBytes = 16777216,
+            float $downSeconds = 5.0,
+            int $maxRecordBytes = 1048576,
+            string $filter = 'quick',
+            array $resource = [],
+        ) {
+            parent::__construct($level, $bubble);
+            [$this->token, $this->maxRecords, $this->maxBytes, $this->flushSeconds, $this->timeout, $this->connectTimeout, $this->attempts, $this->spool, $this->spoolBytes, $this->downSeconds, $this->maxRecordBytes]
+                = [$token, $maxRecords, $maxBytes, $flushSeconds, $timeout, $connectTimeout, $attempts, $spool, $spoolBytes, $downSeconds, $maxRecordBytes];
+            new Filter($filter);
+            $this->setUp($url, $producer, $filter, $resource);
+        }
+
+        /**
+         * @param array<string, mixed> $record
+         */
+        protected function write(array $record): void
+        {
+            $this->push((string) $record['formatted']);
+        }
+    }
+}
