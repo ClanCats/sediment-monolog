@@ -16,7 +16,6 @@ use Monolog\LogRecord;
  */
 trait ShipsBatches
 {
-    private const SPOOL_SUFFIX = '.json.gz';
 
     private static ?CurlSharePersistentHandle $share = null;
 
@@ -38,6 +37,15 @@ trait ShipsBatches
 
     /** @var array<string, true> */
     private static array $complained = [];
+
+    /**
+     * The ending of a spooled batch's file. A method, not a constant: traits may hold constants
+     * only from PHP 8.2, and this runs on 8.1.
+     */
+    private static function spoolSuffix(): string
+    {
+        return '.json.gz';
+    }
 
     /** @var array{sent: int, dropped: int, spooled: int} */
     private array $stats = ['sent' => 0, 'dropped' => 0, 'spooled' => 0];
@@ -330,7 +338,7 @@ trait ShipsBatches
             $this->complain('dropped', 'the server is unreachable and no spool is set: a batch was dropped');
             return;
         }
-        $name = sprintf('%s/%020d-%d%s', $this->spool, hrtime(true), $batch, self::SPOOL_SUFFIX);
+        $name = sprintf('%s/%020d-%d%s', $this->spool, hrtime(true), $batch, self::spoolSuffix());
         $tmp = $name . '.tmp';
         if (@file_put_contents($tmp, $packed) === false || !@rename($tmp, $name)) {
             @unlink($tmp);
@@ -351,7 +359,7 @@ trait ShipsBatches
         if ($this->spool === null || $this->down()) {
             return;
         }
-        $files = glob($this->spool . '/*' . self::SPOOL_SUFFIX) ?: [];
+        $files = glob($this->spool . '/*' . self::spoolSuffix()) ?: [];
         sort($files);
         foreach (array_slice($files, 0, 50) as $file) {
             $packed = @file_get_contents($file);
@@ -359,7 +367,7 @@ trait ShipsBatches
                 // another process sent it meanwhile
                 continue;
             }
-            $batch = (int) substr(basename($file, self::SPOOL_SUFFIX), 21);
+            $batch = (int) substr(basename($file, self::spoolSuffix()), 21);
             if ($batch <= 0) {
                 @unlink($file);
                 continue;
@@ -373,7 +381,7 @@ trait ShipsBatches
 
     private function trimSpool(): void
     {
-        $files = glob($this->spool . '/*' . self::SPOOL_SUFFIX) ?: [];
+        $files = glob($this->spool . '/*' . self::spoolSuffix()) ?: [];
         sort($files);
         $sizes = [];
         $total = 0;
