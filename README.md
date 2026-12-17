@@ -18,7 +18,7 @@ $log = new Logger('shop', [
 $log->error('payment declined', ['user' => 42, 'code' => 'card_declined']);
 ```
 
-A log call appends to an array. Records go to `/api/ingest` as one gzipped batch when 1000 are
+A log call appends to an array. Records go to `/v1/ingest` as one gzipped batch when 1000 are
 waiting, at 1 MiB, once the oldest is a second old, at the end of the PHP request (`close()`), and
 when a worker resets its logger between jobs (`reset()`).
 

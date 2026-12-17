@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// A stand-in for sediment's /api/ingest under `php -S`. It answers the statuses listed in
+// A stand-in for sediment's /v1/ingest under `php -S`. It answers the statuses listed in
 // $STUB_DIR/mode in turn (the last one repeats) and records each request it got.
 
 $dir = getenv('STUB_DIR');

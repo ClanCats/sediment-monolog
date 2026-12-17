@@ -94,7 +94,7 @@ trait ShipsBatches
      */
     private function setUp(string $url, ?string $producer, string $filter, array $resource): void
     {
-        $this->endpoint = rtrim($url, '/') . '/api/ingest';
+        $this->endpoint = rtrim($url, '/') . '/v1/ingest';
         $this->producer = $producer ?? ((gethostname() ?: 'unknown') . '-php');
         $this->resource = $resource + ['instance' => gethostname() ?: 'unknown', 'pid' => getmypid(), 'php.sapi' => PHP_SAPI];
         $this->formatterFilter = $filter;
@@ -416,7 +416,7 @@ trait ShipsBatches
  * Ships Monolog records to a sediment log server, as sediment events (`SedimentFormatter`).
  * Works with Monolog 2 and 3.
  *
- * Records are kept in memory and sent together, as one gzipped request to `/api/ingest`: when 1000
+ * Records are kept in memory and sent together, as one gzipped request to `/v1/ingest`: when 1000
  * have collected, when they reach 1 MiB, when the oldest is a second old (checked as records
  * come), and always on `close()` (end of the PHP request) and `reset()` (between queue jobs in
  * Laravel and Symfony workers). Logging a record costs an array append.

@@ -124,7 +124,7 @@ $tests = [
         $reqs = $stub->requests();
         check(count($reqs) === 3, 'the last record on close');
         $r = $reqs[0];
-        check($r['path'] === '/api/ingest', 'posted to /api/ingest');
+        check($r['path'] === '/v1/ingest', 'posted to /v1/ingest');
         check($r['headers']['authorization'] === 'Bearer sed_test_token', 'bearer token');
         check($r['headers']['content-encoding'] === 'gzip', 'gzipped');
         check($r['headers']['content-type'] === 'application/json', 'a JSON batch');
