@@ -49,11 +49,15 @@ final class Filter
     /** @var list<string> */
     private array $extra = [];
 
+    /** @var list<string> HEAVY, and `key=value` for the extra keys */
+    private array $heavy = self::HEAVY;
+
     public readonly string $level;
 
     /**
      * @param string       $level `off` (or `none`), `quick` or `heavy`, case and spaces ignored
-     * @param list<string> $extra keys to mask besides the built-in secret words
+     * @param list<string> $extra keys to mask besides the built-in secret words: their values,
+     *                            and, heavy, `key=value` in text
      */
     public function __construct(string $level = 'quick', array $extra = [])
     {
@@ -65,8 +69,19 @@ final class Filter
             throw new \InvalidArgumentException("the filter level is off, quick or heavy, not '{$level}'");
         }
         $this->level = $name;
+        $names = [];
         foreach ($extra as $k) {
             $this->extra[] = self::norm($k);
+            // the key as given or in its norm form, as the Echo filter names it; other characters
+            // than these are left to the key filter
+            foreach (array_unique([strtolower($k), self::norm($k)]) as $form) {
+                if (preg_match('/^[a-z0-9_.-]+$/', $form) === 1) {
+                    $names[] = preg_quote($form, '/');
+                }
+            }
+        }
+        if ($names !== []) {
+            $this->heavy[] = '/(?<![\w])(?:' . implode('|', $names) . ')=\K(?!\[redacted\])[^&\s"\'<>,;)\\\\]+/i';
         }
     }
 
@@ -98,7 +113,7 @@ final class Filter
         if ($this->level !== 'heavy' || strlen($s) < 8) {
             return $s;
         }
-        $out = preg_replace(self::HEAVY, self::MASK, $s);
+        $out = preg_replace($this->heavy, self::MASK, $s);
         return is_string($out) ? $out : $s;
     }
 

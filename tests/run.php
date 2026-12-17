@@ -336,7 +336,7 @@ $tests = [
         $cases = json_decode((string) file_get_contents($file), true, 512, JSON_THROW_ON_ERROR)['cases'];
         check(count($cases) > 40, 'the cases were read');
         foreach ($cases as $c) {
-            $got = (new Filter($c['level']))->text($c['in']);
+            $got = (new Filter($c['level'], $c['extra'] ?? []))->text($c['in']);
             check($got === $c['out'], "{$c['level']}: {$c['in']}\n       want: {$c['out']}\n        got: {$got}");
         }
     },
