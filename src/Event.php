@@ -99,7 +99,8 @@ final class Event
     {
         if ($value === null || is_scalar($value)) {
             if (is_float($value) && !is_finite($value)) {
-                return (string) $value;
+                // written out: newer PHP warns when NAN is cast, and a logger must never warn
+                return is_nan($value) ? 'NAN' : ($value > 0 ? 'INF' : '-INF');
             }
             return $value;
         }

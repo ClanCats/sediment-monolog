@@ -204,6 +204,93 @@ $tests = [
         $left = records(gzdecode(file_get_contents(end($files))));
         check(str_starts_with($left[0]['msg'], 'batch 2'), 'the newest stays');
     },
+    'quota_and_token_answers_are_spooled_without_retrying' => function () use ($stub, $spool) {
+        foreach ([429, 401, 403] as $status) {
+            foreach (spooled($spool) as $f) {
+                unlink($f);
+            }
+            @unlink("{$spool}/.down");
+            $stub->answer((string) $status);
+            $h = handler($stub, ['spool' => $spool, 'attempts' => 4]);
+            (new Logger('a', [$h]))->info("answered {$status}");
+            $h->close();
+            check(count($stub->requests()) === 1, "{$status}: one try, no retries");
+            check(count(spooled($spool)) === 1, "{$status}: spooled for later");
+            check($h->stats()['dropped'] === 0, "{$status}: nothing dropped");
+        }
+        foreach (spooled($spool) as $f) {
+            unlink($f);
+        }
+        @unlink("{$spool}/.down");
+    },
+    'a_body_the_server_will_never_take_is_dropped' => function () use ($stub, $spool) {
+        foreach ([413, 415, 422] as $status) {
+            $stub->answer((string) $status);
+            $h = handler($stub, ['spool' => $spool, 'attempts' => 4]);
+            (new Logger('a', [$h]))->info("answered {$status}");
+            $h->close();
+            check(count($stub->requests()) === 1, "{$status}: one try");
+            check(spooled($spool) === [], "{$status}: not spooled");
+            check($h->stats()['dropped'] === 1, "{$status}: dropped");
+        }
+    },
+    'a_record_over_the_limit_is_dropped_alone' => function () use ($stub) {
+        $stub->answer('200');
+        $h = handler($stub, ['maxRecordBytes' => 300]);
+        $log = new Logger('a', [$h]);
+        $log->info(str_repeat('x', 1000));
+        $log->info('small');
+        $h->close();
+        $reqs = $stub->requests();
+        check(count($reqs) === 1 && count(records($reqs[0]['body'])) === 1, 'only the small one sent');
+        check($h->stats()['dropped'] === 1, 'the big one counted');
+    },
+    'a_web_request_names_its_method_path_and_address' => function () use ($stub) {
+        $stub->answer('200');
+        $saved = $_SERVER;
+        $_SERVER['REQUEST_METHOD'] = 'POST';
+        $_SERVER['REQUEST_URI'] = '/v1/jobs/58397?access_token=abc';
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.9';
+        $_SERVER['HTTP_X_REQUEST_ID'] = 'req-from-proxy';
+        RequestId::reset();
+        $h = handler($stub);
+        $log = new Logger('a', [$h]);
+        $log->pushProcessor(new RequestProcessor());
+        $log->info('handled');
+        $h->close();
+        $_SERVER = $saved;
+        RequestId::reset();
+        $e = records($stub->requests()[0]['body'])[0];
+        check($e['trace'] === 'req-from-proxy', 'the proxy\'s request id is the trace');
+        check($e['attrs']['http.method'] === 'POST' && $e['attrs']['http.ip'] === '203.0.113.9', 'method and address');
+        check($e['attrs']['http.path'] === '/v1/jobs/58397', 'the path without its query string');
+    },
+    'other_trace_keys_and_values_json_cannot_hold' => function () use ($stub) {
+        $stub->answer('200');
+        $h = handler($stub);
+        $log = new Logger('a', [$h]);
+        $deep = ['v' => 'bottom'];
+        for ($i = 0; $i < 12; $i++) {
+            $deep = ['d' => $deep];
+        }
+        $log->info('values', [
+            'request_id' => 'r-9',
+            'when' => new DateTimeImmutable('2026-12-17T10:00:00.5+01:00'),
+            'nan' => NAN,
+            'inf' => -INF,
+            'many' => range(1, 600),
+            'deep' => $deep,
+            'thing' => new ArrayObject([1]),
+        ]);
+        $h->close();
+        $e = records($stub->requests()[0]['body'])[0];
+        check($e['trace'] === 'r-9', 'request_id is the trace');
+        check($e['attrs']['when'] === '2026-12-17T10:00:00.500000+01:00', 'a date as RFC 3339 text');
+        check($e['attrs']['nan'] === 'NAN' && $e['attrs']['inf'] === '-INF', 'NaN and infinity as text');
+        check(count($e['attrs']['many']) === 501 && str_contains($e['attrs']['many']['...'], 'cut'), 'arrays cut at 500 items');
+        check(str_contains(json_encode($e['attrs']['deep']), '[too deep]'), 'deep values cut');
+        check($e['attrs']['thing'] === '[object ArrayObject]', 'other objects by class');
+    },
     'nothing_throws_when_the_server_is_gone' => function () {
         $h = new SedimentHandler('http://127.0.0.1:9', 'sed_x_y', attempts: 2, connectTimeout: 0.2);
         $log = new Logger('a', [$h]);

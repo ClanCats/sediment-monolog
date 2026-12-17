@@ -224,7 +224,7 @@ trait ShipsBatches
                 $this->downUntil = 0.0;
                 return Outcome::Sent;
             }
-            if ($status === 400 || $status === 413 || $status === 415) {
+            if ($status === 400 || $status === 413 || $status === 415 || $status === 422) {
                 // the server will never take this body: retrying or spooling it is pointless
                 $this->stats['dropped']++;
                 $this->complain("refused-{$status}", "the server refused a batch with HTTP {$status}; it was dropped");
