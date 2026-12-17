@@ -1,4 +1,4 @@
-# sediment/monolog
+# clancats/sediment-monolog
 
 Monolog 2 and 3 for the [sediment](https://github.com/ClanCats/sediment) log server. A handler that batches records and ships them over HTTPS, retries without doubling and spools to disk while sediment is away, plus processors that put a request id and the order, user or campaign you are working on onto every record.
 
@@ -6,13 +6,8 @@ PHP 8.1 or newer, with the `curl` and `zlib` extensions.
 
 ## Installing
 
-The package is not on Packagist yet. Until it is, you may install it from a checkout of sediment with a Composer path repository:
-
-```json
-{
-    "repositories": [{"type": "path", "url": "../sediment/client/php"}],
-    "require": {"sediment/monolog": "*@dev"}
-}
+```bash
+composer require clancats/sediment-monolog
 ```
 
 ## Usage
@@ -78,14 +73,14 @@ monolog:
 
 ## Documentation
 
-Request ids, scopes, secret filtering, the TCP intake with Monolog's `LogEntriesHandler`, and every option are in [PHP and Monolog](https://clancats.github.io/sediment/guide/php) (also in the repository as [`docs/guide/php.md`](../../docs/guide/php.md)).
+Request ids, scopes, secret filtering, the TCP intake with Monolog's `LogEntriesHandler`, and every option are in [PHP and Monolog](https://clancats.github.io/sediment/guide/php).
 
 ## Tests
 
 ```bash
 composer install
-php tests/run.php                   # Monolog 3
-../../scripts/monolog2-check.sh     # the same tests on Monolog 2
+php tests/run.php                                            # Monolog 3
+composer update monolog/monolog:^2 -W && php tests/run.php   # the same tests on Monolog 2
 ```
 
-The tests run the handler against a stub server (`tests/stub.php` under `php -S`). `scripts/monolog-check.sh` in the sediment repository runs it against a real server.
+The tests run the handler against a stub server (`tests/stub.php` under `php -S`). `scripts/monolog-check.sh` in the [sediment repository](https://github.com/ClanCats/sediment) runs it against a real server.

@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: php ${{ matrix.php }}, monolog ${{ matrix.monolog }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.1', '8.4']
+        monolog: ['2', '3']
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, zlib
+          tools: composer
+
+      - name: Validate
+        run: composer validate --strict
+
+      - name: Dependencies
+        run: composer update "monolog/monolog:^${{ matrix.monolog }}" --with-all-dependencies --no-interaction --no-progress
+
+      - name: Tests
+        run: php tests/run.php
