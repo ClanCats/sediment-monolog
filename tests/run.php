@@ -231,12 +231,27 @@ $tests = [
         check($r['msg'] === 'GET /v1/x?access_token=[redacted]&y=1 failed', 'the token in the URL');
         check($r['attrs']['body'] === '{"password":"[redacted]","user":"ada"}', 'a secret pair in a JSON string');
         $f = new Filter('heavy');
-        check($f->text('Authorization: Bearer abcdefghijklmnop') === 'Authorization: Bearer [redacted]', 'bearer');
+        check($f->text('Authorization: Bearer abcDEF123456ghi') === 'Authorization: Bearer [redacted]', 'bearer');
         check($f->text('dsn mysql://pjas:hunter2@db-01/pjas') === 'dsn mysql://pjas:[redacted]@db-01/pjas', 'url credentials');
         check($f->text('[apiToken:protected] => s3cr3tvalue99 [took:protected] => 2658') === '[apiToken:protected] => [redacted] [took:protected] => 2658', 'print_r');
         check($f->text('Pipeline execution failed: fetching adform orders. ID: 4379936') === 'Pipeline execution failed: fetching adform orders. ID: 4379936', 'ordinary text stays');
         check((new Filter('quick'))->secret('accessToken') && !(new Filter('quick'))->secret('campaign'), 'camelCase keys');
         check((new Filter('off'))->value('password', 'x') === 'x', 'off masks nothing');
+        check((new Filter(' HEAVY '))->level === 'heavy' && (new Filter('none'))->level === 'off', 'level names as the Echo filter reads them');
+    },
+    // the cases the Echo filter runs too (client/filter/tests/cases.json), so both mask alike;
+    // a copy of this package without the sediment repository around it has none
+    'the_shared_filter_cases_mask_as_the_echo_filter_does' => function () {
+        $file = __DIR__ . '/../../filter/tests/cases.json';
+        if (!is_file($file)) {
+            return;
+        }
+        $cases = json_decode((string) file_get_contents($file), true, 512, JSON_THROW_ON_ERROR)['cases'];
+        check(count($cases) > 40, 'the cases were read');
+        foreach ($cases as $c) {
+            $got = (new Filter($c['level']))->text($c['in']);
+            check($got === $c['out'], "{$c['level']}: {$c['in']}\n       want: {$c['out']}\n        got: {$got}");
+        }
     },
     'an_exception_becomes_attributes' => function () use ($stub) {
         $stub->answer('200');

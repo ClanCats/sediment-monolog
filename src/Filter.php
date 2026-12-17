@@ -29,16 +29,19 @@ final class Filter
         '/(?<![\w"])[\w.-]*(?:token|secret|password|passwd|pwd|api_?key|apikey|credential|signature)s?(?::protected|:private)?\]?\s*(?:=>|:|=)\s*\K(?!\[redacted\])[^\s,;&"\'<>)(\\\\]+/i',
         // "key": "value" in JSON, and \"key\":\"value\" in JSON written into a string
         '/\\\\*"[\w.-]*(?:token|secret|password|passwd|pwd|api_?key|apikey|authorization|cookie|credential|signature)s?\\\\*"\s*:\s*\\\\*"\K(?!\[redacted\])[^"\\\\]*(?=\\\\*")/i',
-        // credentials in an Authorization header or written after one
-        '/(?:bearer|basic|digest|token)\s+\K(?!\[redacted\])[A-Za-z0-9._~+\/=-]{8,}/i',
+        // credentials in an Authorization header or written after one: a word of its own, and the
+        // value must look like one (a digit, an upper-case letter, + / or =), so `Basic
+        // configuration` and `token refreshed` stay
+        '/(?<![A-Za-z0-9_-])(?i:bearer|basic|digest|token)\s+\K(?!\[redacted\])(?=[A-Za-z0-9._~+\/=-]*[A-Z0-9+\/=])[A-Za-z0-9._~+\/=-]{8,}/',
         // the password of user:password@host in a URL
         '/[a-z][a-z0-9+.-]*:\/\/[^\/\s:@"]+:\K(?!\[redacted\])[^\/\s@"]+(?=@)/i',
         // JSON web tokens
-        '/eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/',
+        '/eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/i',
         // private keys
-        '/-----BEGIN[A-Z ]*PRIVATE KEY-----[^-]*-----END[A-Z ]*PRIVATE KEY-----/',
+        '/-----BEGIN[A-Z ]*PRIVATE KEY-----[^-]*-----END[A-Z ]*PRIVATE KEY-----/i',
         // well-known token shapes: AWS, GitHub, Slack, Stripe, Google, OpenAI/Anthropic, sediment
-        '/(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sed_[A-Za-z0-9_-]{16,})/i',
+        // (a word of their own: `disk-usage-...` holds no `sk-` token, `parsed_response_...` no `sed_` one)
+        '/(?<![A-Za-z0-9_-])(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sed_[A-Za-z0-9_-]{16,})/i',
         // Slack webhook paths
         '/hooks\.slack\.com\/services\/\K(?!\[redacted\])[A-Za-z0-9\/]+/i',
     ];
@@ -46,15 +49,22 @@ final class Filter
     /** @var list<string> */
     private array $extra = [];
 
+    public readonly string $level;
+
     /**
-     * @param string       $level `off`, `quick` or `heavy`
+     * @param string       $level `off` (or `none`), `quick` or `heavy`, case and spaces ignored
      * @param list<string> $extra keys to mask besides the built-in secret words
      */
-    public function __construct(public readonly string $level = 'quick', array $extra = [])
+    public function __construct(string $level = 'quick', array $extra = [])
     {
-        if (!in_array($level, ['off', 'quick', 'heavy'], true)) {
+        $name = strtolower(trim($level));
+        if ($name === 'none') {
+            $name = 'off';
+        }
+        if (!in_array($name, ['off', 'quick', 'heavy'], true)) {
             throw new \InvalidArgumentException("the filter level is off, quick or heavy, not '{$level}'");
         }
+        $this->level = $name;
         foreach ($extra as $k) {
             $this->extra[] = self::norm($k);
         }
