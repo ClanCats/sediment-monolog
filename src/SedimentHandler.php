@@ -234,6 +234,12 @@ trait ShipsBatches
                 $this->complain("auth-{$status}", "the server refused the token with HTTP {$status}");
                 break;
             }
+            if ($status === 429) {
+                // the service sent its quota for today: retrying now only gets 429 again, so the
+                // batch is spooled like for a server that is down
+                $this->complain('quota', 'the server refused a batch with HTTP 429: the service is over its daily quota');
+                break;
+            }
             if ($try < $this->attempts) {
                 usleep((int) (($wait / 2 + mt_rand() / mt_getrandmax() * $wait / 2) * 1e6));
                 $wait *= 2;
